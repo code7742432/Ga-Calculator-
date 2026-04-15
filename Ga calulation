@@ -1,0 +1,423 @@
+import React, { useState, useEffect } from 'react';
+import { Calendar, Baby, CalendarDays, Activity, CalendarCheck, Sparkles, Loader2, AlertCircle, CheckCircle2, Apple } from 'lucide-react';
+
+const App = () => {
+  const [activeTab, setActiveTab] = useState('lmp');
+  
+  // Get today's date formatted as YYYY-MM-DD
+  const getTodayString = () => {
+    const today = new Date();
+    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  };
+
+  const [targetDate, setTargetDate] = useState(getTodayString());
+  
+  // LMP States
+  const [lmpDate, setLmpDate] = useState('');
+  
+  // Previous Scan States
+  const [scanDate, setScanDate] = useState('');
+  const [scanWeeks, setScanWeeks] = useState('');
+  const [scanDays, setScanDays] = useState('');
+
+  // AI States
+  const [aiContent, setAiContent] = useState(null);
+  const [aiMode, setAiMode] = useState(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [aiError, setAiError] = useState('');
+
+  // Helper to safely parse dates avoiding timezone offset bugs
+  const parseDate = (dateStr) => {
+    if (!dateStr) return null;
+    const [y, m, d] = dateStr.split('-');
+    return new Date(y, m - 1, d);
+  };
+
+  // Main Calculation Logic
+  const calculateGA = () => {
+    if (!targetDate) return null;
+    const target = parseDate(targetDate);
+
+    if (activeTab === 'lmp' && lmpDate) {
+      const lmp = parseDate(lmpDate);
+      const diffTime = target - lmp;
+      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+
+      if (diffDays < 0) return { error: "Target date cannot be before the LMP date." };
+
+      const weeks = Math.floor(diffDays / 7);
+      const days = diffDays % 7;
+      
+      const edd = new Date(lmp);
+      edd.setDate(edd.getDate() + 280);
+
+      return { weeks, days, edd, totalDays: diffDays };
+    }
+
+    if (activeTab === 'scan' && scanDate && scanWeeks !== '') {
+      const scan = parseDate(scanDate);
+      const diffTime = target - scan;
+      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+      
+      const baseDays = (parseInt(scanWeeks) || 0) * 7 + (parseInt(scanDays) || 0);
+      const totalCurrentDays = baseDays + diffDays;
+
+      if (totalCurrentDays < 0) return { error: "Resulting gestational age is negative. Check your dates." };
+
+      const weeks = Math.floor(totalCurrentDays / 7);
+      const days = totalCurrentDays % 7;
+
+      const edd = new Date(scan);
+      edd.setDate(edd.getDate() + (280 - baseDays));
+
+      return { weeks, days, edd, totalDays: totalCurrentDays };
+    }
+
+    return null;
+  };
+
+  const result = calculateGA();
+
+  // Clear AI insights if the dates change so the user knows they need to fetch a new one
+  useEffect(() => {
+    setAiContent(null);
+    setAiMode(null);
+    setAiError('');
+  }, [lmpDate, scanDate, scanWeeks, scanDays, targetDate, activeTab]);
+
+  // Gemini API Fetch with Exponential Backoff
+  const generateAIContent = async (mode) => {
+    if (!result || result.error) return;
+    
+    setIsGenerating(true);
+    setAiError('');
+    setAiMode(mode);
+    setAiContent(null);
+    
+    const apiKey = ""; // API key is injected by the environment
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    
+    let prompt = "";
+    if (mode === 'update') {
+      prompt = `
+        The user is currently at ${result.weeks} weeks and ${result.days} days of pregnancy. 
+        Write a warm, empathetic, and encouraging weekly update (around 100-150 words). 
+        Include:
+        1. Baby's development: What is happening this week? (Include a cute fruit/vegetable size analogy if applicable).
+        2. Mother's body: Common symptoms or changes they might be experiencing.
+        3. Wellness tip: One helpful tip for this specific week.
+        Formatting rules: Use **bold** for emphasis. Do not use markdown headers (#). Keep paragraphs short.
+      `;
+    } else if (mode === 'checklist') {
+      prompt = `
+        The user is currently at ${result.weeks} weeks and ${result.days} days of pregnancy. 
+        Create a practical checklist of 4-5 things to do or consider this week. 
+        Include medical considerations (e.g., questions to ask the OB/midwife, typical scans for this trimester) and practical prep/nesting tasks.
+        Formatting rules: Use **bold** for emphasis. Format as a bulleted list using '- '. Do not use markdown headers (#).
+      `;
+    } else if (mode === 'nutrition') {
+      prompt = `
+        The user is currently at ${result.weeks} weeks and ${result.days} days of pregnancy. 
+        1. Suggest ONE key nutrient to focus on right now for the baby's specific developmental stage this week.
+        2. Provide a simple, delicious, pregnancy-safe meal or snack idea rich in that nutrient.
+        Formatting rules: Use **bold** for emphasis. Keep it under 100 words. Do not use markdown headers (#).
+      `;
+    }
+
+    const delays = [1000, 2000, 4000, 8000, 16000];
+    const maxRetries = 5;
+
+    for (let i = 0; i < maxRetries; i++) {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }]
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.ok}`);
+        }
+
+        const data = await response.json();
+        const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        
+        if (generatedText) {
+          setAiContent(generatedText);
+          setIsGenerating(false);
+          return;
+        } else {
+          throw new Error("No text generated from Gemini");
+        }
+      } catch (err) {
+        if (i === maxRetries - 1) {
+          setAiError("We couldn't load the insights right now. Please try again later.");
+          setIsGenerating(false);
+        } else {
+          await new Promise(resolve => setTimeout(resolve, delays[i]));
+        }
+      }
+    }
+  };
+
+  // Helper to parse basic markdown (**bold** and lists) into React elements safely
+  const formatMarkdown = (text) => {
+    if (!text) return null;
+    return text.split('\n').map((line, i) => {
+      if (line.trim() === '') return <br key={i} />;
+      
+      const isListItem = line.trim().startsWith('- ') || line.trim().startsWith('* ');
+      const cleanLine = isListItem ? line.trim().substring(2) : line;
+      
+      const parts = cleanLine.split(/(\*\*.*?\*\*)/g);
+      const formattedLine = parts.map((part, j) => {
+        if (part.startsWith('**') && part.endsWith('**')) {
+          return <strong key={j} className="font-bold text-pink-700">{part.slice(2, -2)}</strong>;
+        }
+        return part;
+      });
+
+      if (isListItem) {
+        return (
+          <div key={i} className="flex items-start gap-2 mb-2">
+            <span className="text-pink-500 font-bold mt-0.5">•</span>
+            <span>{formattedLine}</span>
+          </div>
+        );
+      }
+
+      return <p key={i} className="mb-2 leading-relaxed">{formattedLine}</p>;
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-rose-50 flex items-center justify-center p-4 font-sans text-gray-800">
+      <div className="bg-white rounded-3xl shadow-xl w-full max-w-lg overflow-hidden border border-rose-100">
+        
+        {/* Header */}
+        <div className="bg-gradient-to-r from-rose-400 to-pink-500 p-6 text-white text-center relative overflow-hidden">
+          <Baby className="w-12 h-12 mx-auto mb-2 opacity-90" />
+          <h1 className="text-2xl font-bold tracking-wide">Gestational Age Calculator</h1>
+          <p className="text-rose-100 text-sm mt-1">Quick & Accurate Pregnancy Math</p>
+          
+          {/* Decorative circles */}
+          <div className="absolute top-[-20px] left-[-20px] w-24 h-24 bg-white opacity-10 rounded-full"></div>
+          <div className="absolute bottom-[-30px] right-[-20px] w-32 h-32 bg-white opacity-10 rounded-full"></div>
+        </div>
+
+        <div className="p-6">
+          {/* Tabs */}
+          <div className="flex bg-gray-100 rounded-lg p-1 mb-6">
+            <button
+              onClick={() => setActiveTab('lmp')}
+              className={`flex-1 py-2 text-sm font-medium rounded-md transition-all duration-200 flex items-center justify-center gap-2 ${
+                activeTab === 'lmp' ? 'bg-white shadow-sm text-pink-600' : 'text-gray-500 hover:text-gray-700'
+              }`}
+            >
+              <Calendar className="w-4 h-4" />
+              From LMP
+            </button>
+            <button
+              onClick={() => setActiveTab('scan')}
+              className={`flex-1 py-2 text-sm font-medium rounded-md transition-all duration-200 flex items-center justify-center gap-2 ${
+                activeTab === 'scan' ? 'bg-white shadow-sm text-pink-600' : 'text-gray-500 hover:text-gray-700'
+              }`}
+            >
+              <Activity className="w-4 h-4" />
+              From Previous Age
+            </button>
+          </div>
+
+          {/* Form */}
+          <div className="space-y-5">
+            
+            {/* Target Date */}
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1 flex items-center gap-2">
+                <CalendarCheck className="w-4 h-4 text-pink-500" /> Calculate as of (Target Date)
+              </label>
+              <input
+                type="date"
+                value={targetDate}
+                onChange={(e) => setTargetDate(e.target.value)}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-400 focus:border-pink-400 outline-none transition-colors"
+              />
+            </div>
+
+            <hr className="border-gray-100" />
+
+            {/* LMP Specific Inputs */}
+            {activeTab === 'lmp' && (
+              <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
+                <label className="block text-sm font-semibold text-gray-700 mb-1 flex items-center gap-2">
+                  <CalendarDays className="w-4 h-4 text-pink-500" /> First Day of Last Period (LMP)
+                </label>
+                <input
+                  type="date"
+                  value={lmpDate}
+                  onChange={(e) => setLmpDate(e.target.value)}
+                  className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-400 focus:border-pink-400 outline-none transition-colors"
+                />
+              </div>
+            )}
+
+            {/* Previous Scan Specific Inputs */}
+            {activeTab === 'scan' && (
+              <div className="animate-in fade-in slide-in-from-bottom-2 duration-300 space-y-4">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1 flex items-center gap-2">
+                    <CalendarDays className="w-4 h-4 text-pink-500" /> Date of Previous Measurement
+                  </label>
+                  <input
+                    type="date"
+                    value={scanDate}
+                    onChange={(e) => setScanDate(e.target.value)}
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-400 focus:border-pink-400 outline-none transition-colors"
+                  />
+                </div>
+                
+                <div className="flex gap-4">
+                  <div className="flex-1">
+                    <label className="block text-sm font-semibold text-gray-700 mb-1">Weeks</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="42"
+                      placeholder="e.g. 12"
+                      value={scanWeeks}
+                      onChange={(e) => setScanWeeks(e.target.value)}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-400 focus:border-pink-400 outline-none transition-colors"
+                    />
+                  </div>
+                  <div className="flex-1">
+                    <label className="block text-sm font-semibold text-gray-700 mb-1">Days</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="6"
+                      placeholder="e.g. 3"
+                      value={scanDays}
+                      onChange={(e) => setScanDays(e.target.value)}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-400 focus:border-pink-400 outline-none transition-colors"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+          </div>
+
+          {/* Results Section */}
+          <div className="mt-8">
+            {result ? (
+              result.error ? (
+                <div className="bg-red-50 text-red-600 p-4 rounded-xl text-center text-sm font-medium border border-red-100">
+                  {result.error}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-4 animate-in zoom-in-95 duration-300">
+                  {/* Calculation Card */}
+                  <div className="bg-pink-50 border border-pink-100 rounded-2xl p-5 text-center">
+                    <h3 className="text-sm font-bold text-pink-500 uppercase tracking-wider mb-2">
+                      Calculated Gestational Age
+                    </h3>
+                    <div className="text-4xl font-extrabold text-gray-800 mb-1">
+                      {result.weeks} <span className="text-xl font-semibold text-gray-500">wks</span> {result.days} <span className="text-xl font-semibold text-gray-500">days</span>
+                    </div>
+                    {result.weeks >= 42 && (
+                       <div className="text-xs text-orange-600 font-semibold mt-1 bg-orange-100 py-1 px-2 rounded-full inline-block">
+                          Post-term pregnancy
+                       </div>
+                    )}
+                    
+                    <div className="mt-4 pt-4 border-t border-pink-200/60">
+                      <div className="text-xs text-gray-500 font-medium mb-1">Estimated Due Date (EDD)</div>
+                      <div className="text-lg font-bold text-pink-600">
+                        {result.edd.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'long', day: 'numeric' })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* AI Assistant Features */}
+                  {result.weeks > 0 && result.weeks <= 42 && (
+                    <div className="mt-2 space-y-3">
+                      
+                      <div className="flex items-center gap-2 mb-1">
+                        <Sparkles className="w-5 h-5 text-fuchsia-500" />
+                        <h3 className="font-bold text-gray-700 text-sm">AI Pregnancy Assistant</h3>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <button 
+                          onClick={() => generateAIContent('update')}
+                          disabled={isGenerating}
+                          className={`py-2 px-3 text-xs sm:text-sm rounded-xl shadow-sm font-semibold flex flex-col items-center justify-center gap-1 transition-all ${aiMode === 'update' ? 'bg-fuchsia-500 text-white border-transparent' : 'bg-white border border-fuchsia-200 text-fuchsia-700 hover:bg-fuchsia-50'}`}
+                        >
+                          <Baby className={`w-4 h-4 ${aiMode === 'update' ? 'text-white' : 'text-fuchsia-500'}`} />
+                          Weekly Update
+                        </button>
+                        <button 
+                          onClick={() => generateAIContent('checklist')}
+                          disabled={isGenerating}
+                          className={`py-2 px-3 text-xs sm:text-sm rounded-xl shadow-sm font-semibold flex flex-col items-center justify-center gap-1 transition-all ${aiMode === 'checklist' ? 'bg-fuchsia-500 text-white border-transparent' : 'bg-white border border-fuchsia-200 text-fuchsia-700 hover:bg-fuchsia-50'}`}
+                        >
+                          <CheckCircle2 className={`w-4 h-4 ${aiMode === 'checklist' ? 'text-white' : 'text-fuchsia-500'}`} />
+                          To-Do List
+                        </button>
+                        <button 
+                          onClick={() => generateAIContent('nutrition')}
+                          disabled={isGenerating}
+                          className={`py-2 px-3 text-xs sm:text-sm rounded-xl shadow-sm font-semibold flex flex-col items-center justify-center gap-1 transition-all ${aiMode === 'nutrition' ? 'bg-fuchsia-500 text-white border-transparent' : 'bg-white border border-fuchsia-200 text-fuchsia-700 hover:bg-fuchsia-50'}`}
+                        >
+                          <Apple className={`w-4 h-4 ${aiMode === 'nutrition' ? 'text-white' : 'text-fuchsia-500'}`} />
+                          Nutrition
+                        </button>
+                      </div>
+
+                      {isGenerating && (
+                        <div className="w-full py-6 bg-fuchsia-50 rounded-xl border border-fuchsia-100 flex flex-col items-center justify-center gap-3 mt-3">
+                          <Loader2 className="w-8 h-8 text-fuchsia-500 animate-spin" />
+                          <p className="text-sm text-fuchsia-700 font-medium animate-pulse">Consulting the AI doula...</p>
+                        </div>
+                      )}
+
+                      {aiError && (
+                        <div className="w-full p-4 bg-red-50 text-red-600 rounded-xl text-sm flex items-start gap-2 border border-red-100 mt-3">
+                          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+                          <p>{aiError}</p>
+                        </div>
+                      )}
+
+                      {aiContent && !isGenerating && (
+                        <div className="bg-gradient-to-br from-violet-50 to-fuchsia-50 p-5 rounded-2xl border border-fuchsia-100 shadow-inner mt-3 animate-in fade-in slide-in-from-top-2 duration-300">
+                          <div className="flex items-center gap-2 mb-3">
+                            <Sparkles className="w-5 h-5 text-fuchsia-500" />
+                            <h3 className="font-bold text-fuchsia-800 text-lg">
+                              {aiMode === 'update' && `Week ${result.weeks} Update`}
+                              {aiMode === 'checklist' && `Week ${result.weeks} Checklist`}
+                              {aiMode === 'nutrition' && `Nutrition Focus`}
+                            </h3>
+                          </div>
+                          <div className="text-gray-700 text-sm">
+                            {formatMarkdown(aiContent)}
+                          </div>
+                          <div className="mt-4 pt-3 border-t border-fuchsia-200/50 flex items-start gap-2 text-xs text-fuchsia-600/70">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <p>This information is generated by AI and is for educational purposes only. Always consult your healthcare provider for medical advice.</p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                </div>
+              )
+            ) : (
+              <div className="bg-gray-50 border border-gray-100 border-dashed rounded-2xl p-6 text-center text-gray-400">
+                <Baby className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                <p className="text-sm">Enter the dates above to see the calculation.</p>
+          
